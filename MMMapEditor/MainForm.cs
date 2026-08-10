@@ -163,6 +163,8 @@ namespace MMMapEditor
         private bool isApplyingEditorHistoryState;
         private bool isRestoringCellSettings;
         private readonly Dictionary<string, JObject> _objectsData = new Dictionary<string, JObject>(); // Приватное поле для хранения данных объектов из JSON
+        private readonly Dictionary<string, int[,]> centralObjectPixelCache =
+            new Dictionary<string, int[,]>(StringComparer.Ordinal);
         public string ActiveConfigObjectFile { get; set; }
         private LocalizedDirectionsForm localizedDirectionsForm; // Новые свойства для управления формой настроек
         private string mapSector = "";
@@ -176,6 +178,11 @@ namespace MMMapEditor
 
 
         public MainForm()
+            : this(initializeObjectProfile: true)
+        {
+        }
+
+        private MainForm(bool initializeObjectProfile)
         {
             InitializeComponent();
             this.Font = new Font("Segoe UI", 9f); // Явно присваиваем шрифт
@@ -189,6 +196,10 @@ namespace MMMapEditor
             CreateControls(); // Функция для создания правой панели
             InitializeAllCells(); // Начальное задание свойств каждой клетки
             CreateContxtMenu();
+
+            if (!initializeObjectProfile)
+                return;
+
             showSecretPassages = GetBooleanSetting("DisplaySettings", "ShowSecretPassages", true);
             showDangerousWaterCells = GetBooleanSetting("DisplaySettings", "ShowDangerousWaterCells", true);
             showDangerousDesertCells = GetBooleanSetting("DisplaySettings", "ShowDangerousDesertCells", true);
@@ -216,6 +227,18 @@ namespace MMMapEditor
             else
                 ReloadData(defaultConfigObjectFile);
 
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                highlightPen.Dispose();
+                multiSelectionPen.Dispose();
+                fullStoneWallPattern?.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
 
         // Дополнительный метод перевода русских названий в английские
@@ -305,6 +328,7 @@ namespace MMMapEditor
         public void ReloadData(string configCentralObjectFile)
         {
             _objectsData.Clear();
+            centralObjectPixelCache.Clear();
             LoadObjectsData(configCentralObjectFile);  // Новая загрузка данных объектов
             LoadNamesFromJson(); // Заполняем выпадающий список объектов из файла
             RefreshMapImages();
@@ -1580,6 +1604,12 @@ namespace MMMapEditor
             loadItem = new ToolStripMenuItem("&Загрузить");
             loadItem.Click += LoadItem_Click;
             fileMenuItem.DropDownItems.Add(loadItem);
+
+            ToolStripMenuItem exportMenuItem = new ToolStripMenuItem("Экспорт");
+            ToolStripMenuItem exportPngMenuItem = new ToolStripMenuItem("PNG");
+            exportPngMenuItem.Click += ExportPngMenuItem_Click;
+            exportMenuItem.DropDownItems.Add(exportPngMenuItem);
+            fileMenuItem.DropDownItems.Add(exportMenuItem);
 
             // Создаем пункт меню "Поменять на"
             changeToMapsDropdown = new ToolStripMenuItem("Поменять на");
@@ -5182,6 +5212,101 @@ namespace MMMapEditor
             }
         }
 
+        private void ExportPngMenuItem_Click(object sender, EventArgs e)
+        {
+            string mapsDirectory = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                "MM1_Maps");
+
+            using var exportForm = new PngExportForm(
+                mapsDirectory,
+                new Size(GridSize * CellSize, GridSize * CellSize),
+                ExportMapsToPng);
+            exportForm.ShowDialog(this);
+        }
+
+        private Size ExportMapsToPng(
+            IReadOnlyList<MapPngPlacement> placements,
+            string outputPath,
+            Action<int, int, string> reportProgress)
+        {
+            using var renderHost = new MainForm(initializeObjectProfile: false);
+            renderHost.CopyMapRenderingConfigurationFrom(this);
+
+            return MapPngExporter.ExportToPng(
+                placements,
+                outputPath,
+                new Size(GridSize * CellSize, GridSize * CellSize),
+                renderHost.RenderMapFileForPng,
+                reportProgress);
+        }
+
+        private void CopyMapRenderingConfigurationFrom(MainForm source)
+        {
+            _objectsData.Clear();
+            centralObjectPixelCache.Clear();
+            foreach (var entry in source._objectsData)
+                _objectsData[entry.Key] = entry.Value;
+
+            ActiveConfigObjectFile = source.ActiveConfigObjectFile;
+            showSecretPassages = source.showSecretPassages;
+            showDangerousWaterCells = source.showDangerousWaterCells;
+            showDangerousDesertCells = source.showDangerousDesertCells;
+            showDangerousSwampCells = source.showDangerousSwampCells;
+        }
+
+        private Bitmap RenderMapFileForPng(string filename)
+        {
+            InitializeAllCells();
+            noteStyleSpansPerCell.Clear();
+            LoadMap(
+                filename,
+                loadAttachedImages: false);
+
+            var renderedMap = new Bitmap(
+                GridSize * CellSize,
+                GridSize * CellSize,
+                PixelFormat.Format32bppArgb);
+
+            try
+            {
+                using Graphics mapGraphics = Graphics.FromImage(renderedMap);
+                mapGraphics.Clear(Color.Black);
+
+                for (int screenRow = 0; screenRow < GridSize; screenRow++)
+                {
+                    for (int x = 0; x < GridSize; x++)
+                    {
+                        Point position = new Point(x, GridSize - 1 - screenRow);
+                        using var cellBitmap = new Bitmap(
+                            CellSize,
+                            CellSize,
+                            PixelFormat.Format32bppArgb);
+                        using (Graphics cellGraphics = Graphics.FromImage(cellBitmap))
+                        {
+                            cellGraphics.Clear(Color.Black);
+                            PrepareCellImage(
+                                position,
+                                cellGraphics,
+                                new Rectangle(0, 0, CellSize, CellSize));
+                        }
+
+                        mapGraphics.DrawImageUnscaled(
+                            cellBitmap,
+                            x * CellSize,
+                            screenRow * CellSize);
+                    }
+                }
+
+                return renderedMap;
+            }
+            catch
+            {
+                renderedMap.Dispose();
+                throw;
+            }
+        }
+
         private void LoadItem_Click(object sender, EventArgs e)
         {
             if (isMapModified)
@@ -5240,16 +5365,21 @@ namespace MMMapEditor
             }
         }
 
-        private void LoadMap(string filename)
+        private void LoadMap(
+            string filename,
+            bool loadAttachedImages = true)
         {
             // Читаем данные из файла
             string jsonContent = File.ReadAllText(filename);
 
             // Десериализуем JSON
-            dynamic data = JsonConvert.DeserializeObject(jsonContent);
+            JObject parsedData = JsonConvert.DeserializeObject<JObject>(jsonContent)
+                ?? throw new InvalidDataException("Файл карты не содержит корректных данных JSON.");
+            dynamic data = parsedData;
 
             // Получаем список ячеек
-            JArray cellsData = data.Cells;
+            JArray cellsData = parsedData["Cells"] as JArray
+                ?? throw new InvalidDataException("В файле карты отсутствует массив Cells.");
 
             lastSavedFilename = filename; // Запоминаем путь к файлу
             ClearMultiSelectedCells();
@@ -5291,12 +5421,13 @@ namespace MMMapEditor
                 notesPerCell[pos] = (string)cellInfo.Note;
 
                 // Восстановим изображение (если оно есть)
-                if (cellInfo.Image != null)
+                if (loadAttachedImages && cellInfo.Image != null)
                 {
                     byte[] bytes = Convert.FromBase64String((string)cellInfo.Image);
                     using (MemoryStream ms = new MemoryStream(bytes))
+                    using (Image decodedImage = Image.FromStream(ms))
                     {
-                        imagesPerCell[pos] = Image.FromStream(ms);
+                        imagesPerCell[pos] = new Bitmap(decodedImage);
                     }
                 }
                 else
@@ -6226,7 +6357,7 @@ namespace MMMapEditor
                     // Красятся пиксели с четными индексами суммы x+y
                     if ((x + y) % 4 == 0)
                     {
-                        g.FillRectangle(new SolidBrush(Color.LightGray), x, y, 1, 1);
+                        g.FillRectangle(Brushes.LightGray, x, y, 1, 1);
                     }
                 }
             }
@@ -6257,7 +6388,7 @@ namespace MMMapEditor
                     // Если пиксель достаточно тёмный, делаем его прозрачным
                     if (brightness < brightness_limit)
                     {
-                        g.FillRectangle(new SolidBrush(Color.Transparent), bounds.X + x * scale, bounds.Y + y * scale, scale, scale);
+                        g.FillRectangle(Brushes.Transparent, bounds.X + x * scale, bounds.Y + y * scale, scale, scale);
                     }
                     else
                     {
@@ -6268,7 +6399,10 @@ namespace MMMapEditor
 
                         // Рисуем пиксель нормальным цветом
                         Color pixelColor = Color.FromArgb(alpha, red, green, blue);
-                        g.FillRectangle(new SolidBrush(pixelColor), shift_x + bounds.X + x * scale, shift_y + bounds.Y + y * scale, scale, scale);
+                        using (SolidBrush pixelBrush = new SolidBrush(pixelColor))
+                        {
+                            g.FillRectangle(pixelBrush, shift_x + bounds.X + x * scale, shift_y + bounds.Y + y * scale, scale, scale);
+                        }
                     }
                 }
             }
@@ -6296,7 +6430,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(exitWordPatternToUse.GetLength(1), exitWordPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(exitWordPatternToUse.GetLength(1), exitWordPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -6307,7 +6441,10 @@ namespace MMMapEditor
                         int value = exitWordPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -6366,7 +6503,7 @@ namespace MMMapEditor
         {
             int[,] roughWordPatternToUse = Passage_Pixels_Patterns.rough_word;
 
-            Bitmap roughWordBitmap = new Bitmap(roughWordPatternToUse.GetLength(1), roughWordPatternToUse.GetLength(0));
+            using Bitmap roughWordBitmap = new Bitmap(roughWordPatternToUse.GetLength(1), roughWordPatternToUse.GetLength(0));
             using (Graphics roughGraphics = Graphics.FromImage(roughWordBitmap))
             using (SolidBrush roughBrush = new SolidBrush(roughWordColor))
             {
@@ -6616,7 +6753,7 @@ namespace MMMapEditor
     };
 
             // Рендер лестницы
-            Bitmap stairsBitmap = new Bitmap(stairsPatternToUse.GetLength(1), stairsPatternToUse.GetLength(0));
+            using Bitmap stairsBitmap = new Bitmap(stairsPatternToUse.GetLength(1), stairsPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(stairsBitmap))
             {
                 // Отрисовка лестницы на временное изображение
@@ -6627,7 +6764,10 @@ namespace MMMapEditor
                         int value = stairsPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -6692,7 +6832,7 @@ namespace MMMapEditor
             Direction oppositeDirection = GetOppositeDirection(direction);
 
             // Создаем изображение лестницы вверх
-            Bitmap originalStairsImage = new Bitmap(bounds.Width, bounds.Height);
+            using Bitmap originalStairsImage = new Bitmap(bounds.Width, bounds.Height);
             using (Graphics imgG = Graphics.FromImage(originalStairsImage))
             {
                 DrawStairsUp(imgG, bounds, oppositeDirection); // Нарисовать оригинальную лестницу вверх
@@ -6763,8 +6903,8 @@ namespace MMMapEditor
             float maxFontSize = CalculateOptimalFontSize(g, word, bounds.Width, bounds.Height);
 
             // Создаем оптимальный шрифт
-            Font font = new Font(FontFamily.GenericSansSerif, maxFontSize, FontStyle.Bold);
-            StringFormat format = new StringFormat();
+            using Font font = new Font(FontFamily.GenericSansSerif, maxFontSize, FontStyle.Bold);
+            using StringFormat format = new StringFormat();
             format.Alignment = StringAlignment.Center;
             format.LineAlignment = StringAlignment.Center;
 
@@ -6778,7 +6918,7 @@ namespace MMMapEditor
             g.CompositingQuality = CompositingQuality.HighQuality;
 
             // Промежуточный буфер для отрисовки
-            Bitmap bufferBmp = new Bitmap(bounds.Width + 2, bounds.Height);
+            using Bitmap bufferBmp = new Bitmap(bounds.Width + 2, bounds.Height);
             using (Graphics bufferG = Graphics.FromImage(bufferBmp))
             {
                 // Очистим буфер
@@ -6957,7 +7097,7 @@ namespace MMMapEditor
         void DrawFilteredHotPinkPassageWord(Graphics g, Rectangle bounds, Direction direction, string word, bool correctLetterC, Point offset)
         {
             // Предполагаем, что DrawSecret создает изображение с размерами bounds
-            Bitmap originaSecretTextImage = new Bitmap(bounds.Width, bounds.Height);
+            using Bitmap originaSecretTextImage = new Bitmap(bounds.Width, bounds.Height);
             using (Graphics imgG = Graphics.FromImage(originaSecretTextImage))
             {
                 DrawPassageWord(imgG, bounds, direction, word); // РИСУЕМ оригинальное изображение
@@ -7017,7 +7157,7 @@ namespace MMMapEditor
         private void DrawFilteredDarkPinkPassageWord(Graphics g, Rectangle bounds, Direction direction, string word, bool correctLetterC, Point offset)
         {
             // Исходное изображение SECRET
-            Bitmap originalSecretTextImage = new Bitmap(bounds.Width, bounds.Height);
+            using Bitmap originalSecretTextImage = new Bitmap(bounds.Width, bounds.Height);
             using (Graphics imgG = Graphics.FromImage(originalSecretTextImage))
             {
                 DrawFilteredHotPinkPassageWord(imgG, bounds, direction, word, correctLetterC); // Нарисовать оригинальный текст
@@ -7072,7 +7212,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -7083,7 +7223,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -7150,7 +7293,7 @@ namespace MMMapEditor
 
             while (fontSize > 1f) // ограничиваем минимальное значение размера шрифта
             {
-                Font testFont = new Font(FontFamily.GenericSansSerif, fontSize, FontStyle.Bold);
+                using Font testFont = new Font(FontFamily.GenericSansSerif, fontSize, FontStyle.Bold);
                 SizeF size = g.MeasureString(text, testFont);
 
                 // Если ширина или высота текста превышают доступные пределы, уменьшаем размер шрифта
@@ -7229,7 +7372,7 @@ namespace MMMapEditor
         private void DrawRoundedDoor(Graphics g, Rectangle bounds, Direction direction)
         {
             // Создаем оригинальное изображение двери
-            Bitmap originalDoorImage = new Bitmap(bounds.Width, bounds.Height);
+            using Bitmap originalDoorImage = new Bitmap(bounds.Width, bounds.Height);
             using (Graphics drawSurface = Graphics.FromImage(originalDoorImage))
             {
                 DrawDoor(drawSurface, bounds, direction); // Рисуем обычную дверь
@@ -7336,7 +7479,7 @@ namespace MMMapEditor
             int barThickness = 1;
             int spacing = 1;
 
-            Bitmap grateImage = new Bitmap(grateWidth, grateHeight);
+            using Bitmap grateImage = new Bitmap(grateWidth, grateHeight);
             using (Graphics imgG = Graphics.FromImage(grateImage))
             {
                 imgG.Clear(Color.FromArgb(1, 1, 1));
@@ -7407,7 +7550,7 @@ namespace MMMapEditor
         private void DrawRoundedGrate(Graphics g, Rectangle cellBounds, Direction direction)
         {
             // Создаем оригинальное изображение решётки
-            Bitmap originalGrateImage = new Bitmap(cellBounds.Width, cellBounds.Height);
+            using Bitmap originalGrateImage = new Bitmap(cellBounds.Width, cellBounds.Height);
             using (Graphics drawSurface = Graphics.FromImage(originalGrateImage))
             {
                 DrawGrate(drawSurface, cellBounds, direction); // Рисуем обычную решётку
@@ -7929,31 +8072,24 @@ namespace MMMapEditor
                     int upMargin = ReadObjectInt(obj, "UpMargin", "RightMargin");
                     int brightnessLimit = ReadObjectInt(obj, "FilterLevel");
 
-                    // Получаем изображение из IconBase64
-                    string iconBase64 = obj["IconBase64"]?.ToString() ?? "";
-                    Image icon = null;
-                    if (!string.IsNullOrEmpty(iconBase64))
-                    {
-                        byte[] bytes = Convert.FromBase64String(iconBase64);
-                        using (MemoryStream stream = new MemoryStream(bytes))
-                        {
-                            icon = Image.FromStream(stream);
-                        }
-                    }
-
                     if (centralOption == "Пустота") { }
                     else if (centralOption == "Не исследовано")
                         DrawUnexplored(g, bounds, pos);
                     else
                     {
-                        // Если изображение доступно, создаем массив пикселей
-                        int[,] bodyPixels = null;
-                        if (icon != null)
+                        string iconBase64 = obj["IconBase64"]?.ToString() ?? "";
+                        if (!string.IsNullOrEmpty(iconBase64))
                         {
-                            bodyPixels = ConvertImageToPixelArray(icon);
+                            if (!centralObjectPixelCache.TryGetValue(centralOption, out int[,] bodyPixels))
+                            {
+                                byte[] bytes = Convert.FromBase64String(iconBase64);
+                                using var stream = new MemoryStream(bytes);
+                                using Image decodedIcon = Image.FromStream(stream);
+                                bodyPixels = ConvertImageToPixelArray(decodedIcon);
+                                centralObjectPixelCache[centralOption] = bodyPixels;
+                            }
 
                             // Передаем параметры в DrawCentralCell
-
                             DrawCentralCell(g, bounds, leftMargin, upMargin, brightnessLimit, bodyPixels);
                         }
                     }
@@ -7961,21 +8097,23 @@ namespace MMMapEditor
                 else
                 {
                     // Если центральный объект не найден, рисуем вопросительный знак
-                    Font questionFont = new Font("Arial", 24, FontStyle.Bold);
+                    using Font questionFont = new Font("Arial", 24, FontStyle.Bold);
                     Brush questionBrush = centralOption == AnyObjectSpecOption
                         ? Brushes.LightSkyBlue
                         : centralOption == AnyObjectOption
                             ? Brushes.White
                             : Brushes.Yellow;
 
+                    using StringFormat questionFormat = new StringFormat()
+                    {
+                        Alignment = StringAlignment.Center,
+                        LineAlignment = StringAlignment.Center
+                    };
+
                     g.DrawString("?", questionFont, questionBrush, new PointF(
                 bounds.X + bounds.Width / 2, // центр по горизонтали
                 bounds.Y + bounds.Height / 2 + 1 // центр по вертикали + смещение вниз на 1 пиксель
-                                               ), new StringFormat()
-                                               {
-                                                   Alignment = StringAlignment.Center,
-                                                   LineAlignment = StringAlignment.Center
-                                               });
+                                               ), questionFormat);
                 }
             }
 
@@ -8008,15 +8146,16 @@ namespace MMMapEditor
 
             using (Font questionFont = new Font("Arial", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
             using (Brush questionBrush = new SolidBrush(Color.FromArgb(164, 0x17, 0x78, 0x33)))
+            using (StringFormat questionFormat = new StringFormat()
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center
+            })
             {
                 g.DrawString("?", questionFont, questionBrush, new PointF(
                     bounds.X + bounds.Width / 2,
                     bounds.Y + bounds.Height / 2 + 1
-                ), new StringFormat()
-                {
-                    Alignment = StringAlignment.Center,
-                    LineAlignment = StringAlignment.Center
-                });
+                ), questionFormat);
             }
         }
 
@@ -8143,7 +8282,7 @@ namespace MMMapEditor
             int doorHeight = (bounds.Height / 6) + 1; // Высоту уменьшаем вдвое
 
             // Создаем временное изображение двери
-            Bitmap doorImage = new Bitmap(doorWidth, doorHeight);
+            using Bitmap doorImage = new Bitmap(doorWidth, doorHeight);
             using (Graphics imgG = Graphics.FromImage(doorImage))
             {
                 // Рисунок двери
@@ -8400,7 +8539,10 @@ namespace MMMapEditor
                     }
 
                     // Заполняем пиксел цветом
-                    g.FillRectangle(new SolidBrush(pixelColor), xStart + x, yStart + y, 1, 1);
+                    using (SolidBrush pixelBrush = new SolidBrush(pixelColor))
+                    {
+                        g.FillRectangle(pixelBrush, xStart + x, yStart + y, 1, 1);
+                    }
                 }
             }
         }
@@ -8555,7 +8697,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -8566,7 +8708,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -8645,7 +8790,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -8656,7 +8801,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -8734,7 +8882,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -8745,7 +8893,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -8822,7 +8973,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -8833,7 +8984,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -8906,7 +9060,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -8917,7 +9071,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -8990,7 +9147,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -9001,7 +9158,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -9075,7 +9235,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -9086,7 +9246,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -9160,7 +9323,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -9171,7 +9334,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -9245,7 +9411,7 @@ namespace MMMapEditor
     };
 
             // Рендер картинки
-            Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
+            using Bitmap exitWordBitmap = new Bitmap(firPatternToUse.GetLength(1), firPatternToUse.GetLength(0));
             using (Graphics stairsGraphics = Graphics.FromImage(exitWordBitmap))
             {
                 // Отрисовка картинки на временное изображение
@@ -9256,7 +9422,10 @@ namespace MMMapEditor
                         int value = firPatternToUse[y, x];
                         if (colorMap.ContainsKey(value))
                         {
-                            stairsGraphics.FillRectangle(new SolidBrush(colorMap[value]), x, y, 1, 1);
+                            using (SolidBrush pixelBrush = new SolidBrush(colorMap[value]))
+                            {
+                                stairsGraphics.FillRectangle(pixelBrush, x, y, 1, 1);
+                            }
                         }
                     }
                 }
@@ -9350,7 +9519,7 @@ namespace MMMapEditor
                 RectangleF ellipseRect = new RectangleF(x - initialRadius, y - initialRadius, initialRadius * 2, initialRadius * 2);
 
                 // Формирование пути для нужной формы
-                GraphicsPath path = new GraphicsPath();
+                using GraphicsPath path = new GraphicsPath();
 
                 // Обрабатываем возможные пересечения границ
                 if (ellipseRect.IntersectsWith(segmentBounds))
@@ -9418,7 +9587,7 @@ namespace MMMapEditor
             Rectangle upperSegmentRight = new Rectangle(0, 2, bounds.Width, (bounds.Height / 6) + 1);
 
             // Матрица вращения для некоторых направлений
-            Matrix rotationMatrix = new Matrix();
+            using Matrix rotationMatrix = new Matrix();
 
             // Первая задача — рисуем саму стену
             if (direction == Direction.Top)
@@ -9504,9 +9673,9 @@ namespace MMMapEditor
                     PointF[] points = GenerateIrregularShape(random, stoneWidth, stoneHeight);
 
                     // Преобразование координат полигона
-                    GraphicsPath path = new GraphicsPath();
+                    using GraphicsPath path = new GraphicsPath();
                     path.AddPolygon(points);
-                    Matrix translationMatrix = new Matrix();
+                    using Matrix translationMatrix = new Matrix();
                     translationMatrix.Translate(x, y);
                     path.Transform(translationMatrix);
 
