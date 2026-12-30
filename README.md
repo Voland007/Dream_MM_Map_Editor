@@ -13,6 +13,8 @@
 -   ⚙️ Автовычисление координат каждой ячейки, избавляя вас от их ручной записи.
 -   📝 Возможность оставлять заметки к ячейкам и удобно искать по ним среди всех созданных вами карт.
 -   🖼 Прикрепление скриншотов прямо из буфера обмена.
+-   🔄 Поворот всей карты на 90°, 180° или 270° и отражение по вертикали или горизонтали. Действие можно отменить и повторить.
+-   🗺️ Экспорт нескольких карт в один PNG через «Карта → Экспорт → PNG». Расположите карты вручную или используйте готовую сетку от A-1 до E-4.
 -   🔀 Удобная копирование ранее созданных ячеек для быстрого заполнения схожих участков карты.
 -   🗂 Поддержка индивидуальных наборов игровых объектов с возможностью установки уникального вида ("тайла") и названия каждого объекта.
 -   👍 Совместимость с обменом наборами объектов между пользователями.
@@ -48,6 +50,8 @@ Our editor addresses this issue by providing gamers with a convenient digital wa
 -   ⚙️ Automatic calculation of cell coordinates, eliminating manual entry.
 -   📝 Add notes to cells and search them across all your created maps.
 -   🖼 Attach screenshots directly from clipboard.
+-   🔄 Rotate the entire map by 90°, 180° or 270°, or flip it vertically or horizontally. You can undo and redo each transformation.
+-   🗺️ Export multiple maps to a single PNG. Arrange the maps manually or use the default A-1 to E-4 layout.
 -   🔀 Easily copy previously created cells for quick filling similar areas.
 -   🗂 Support custom sets of game objects with unique tile design and naming options.
 -   👍 Share object collections between users.

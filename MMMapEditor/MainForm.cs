@@ -526,6 +526,87 @@ namespace MMMapEditor
                 : new List<Point>();
         }
 
+        private ToolStripMenuItem CreateMapTransformMenuItem(
+            string text,
+            MapTransformation transformation)
+        {
+            var menuItem = new ToolStripMenuItem(text);
+            menuItem.Click += (sender, e) => TransformMap(transformation);
+            return menuItem;
+        }
+
+        private void TransformMap(MapTransformation transformation)
+        {
+            Dictionary<Point, Directions<string>> transformedBorders =
+                MapTransformationUtilities.TransformCells(
+                    borders,
+                    GridSize,
+                    transformation,
+                    directions => MapTransformationUtilities.TransformDirections(directions, transformation));
+            Dictionary<Point, Directions<int>> transformedPassages =
+                MapTransformationUtilities.TransformCells(
+                    passageDict,
+                    GridSize,
+                    transformation,
+                    directions => MapTransformationUtilities.TransformDirections(directions, transformation));
+            Dictionary<Point, Directions<bool>> transformedClosedStates =
+                MapTransformationUtilities.TransformCells(
+                    closedStates,
+                    GridSize,
+                    transformation,
+                    directions => MapTransformationUtilities.TransformDirections(directions, transformation));
+            Dictionary<Point, Directions<bool>> transformedMessageStates =
+                MapTransformationUtilities.TransformCells(
+                    messageStates,
+                    GridSize,
+                    transformation,
+                    directions => MapTransformationUtilities.TransformDirections(directions, transformation));
+
+            Dictionary<Point, string> transformedCentralOptions =
+                MapTransformationUtilities.TransformCells(centralOptions, GridSize, transformation);
+            Dictionary<Point, string> transformedNotes =
+                MapTransformationUtilities.TransformCells(notesPerCell, GridSize, transformation);
+            Dictionary<Point, List<NoteInlineStyleSpan>> transformedNoteStyles =
+                MapTransformationUtilities.TransformCells(noteStyleSpansPerCell, GridSize, transformation);
+            Dictionary<Point, Image> transformedImages =
+                MapTransformationUtilities.TransformCells(imagesPerCell, GridSize, transformation);
+            Dictionary<Point, bool> transformedDangerStates =
+                MapTransformationUtilities.TransformCells(isDangerStates, GridSize, transformation);
+            Dictionary<Point, bool> transformedNoMagicStates =
+                MapTransformationUtilities.TransformCells(noMagicStates, GridSize, transformation);
+            Dictionary<Point, Lighting> transformedDarkeningLevels =
+                MapTransformationUtilities.TransformCells(darkeningLevels, GridSize, transformation);
+
+            Point? transformedMostDangerousCell = mostDangerousCell.HasValue
+                ? MapTransformationUtilities.TransformPoint(mostDangerousCell.Value, GridSize, transformation)
+                : null;
+            Point? transformedMostPeacefulCell = mostPeacefulCell.HasValue
+                ? MapTransformationUtilities.TransformPoint(mostPeacefulCell.Value, GridSize, transformation)
+                : null;
+
+            RecordEditorStateForUndo();
+
+            borders = transformedBorders;
+            passageDict = transformedPassages;
+            closedStates = transformedClosedStates;
+            messageStates = transformedMessageStates;
+            centralOptions = transformedCentralOptions;
+            notesPerCell = transformedNotes;
+            noteStyleSpansPerCell = transformedNoteStyles;
+            imagesPerCell = transformedImages;
+            isDangerStates = transformedDangerStates;
+            noMagicStates = transformedNoMagicStates;
+            darkeningLevels = transformedDarkeningLevels;
+            mostDangerousCell = transformedMostDangerousCell;
+            mostPeacefulCell = transformedMostPeacefulCell;
+
+            RefreshMapImages();
+            if (selectedPosition.HasValue)
+                RestoreSettings(selectedPosition.Value);
+
+            isMapModified = true;
+        }
+
         private bool ApplyCellEditToTargets(Func<Point, bool> hasChanged, Action<Point> applyChange)
         {
             List<Point> changedPositions = GetTargetPositionsForEdit()
@@ -1604,6 +1685,30 @@ namespace MMMapEditor
             loadItem = new ToolStripMenuItem("&Загрузить");
             loadItem.Click += LoadItem_Click;
             fileMenuItem.DropDownItems.Add(loadItem);
+
+            ToolStripMenuItem transformMapMenuItem = new ToolStripMenuItem("Повернуть/отразить");
+            ToolStripMenuItem rotateMapMenuItem = new ToolStripMenuItem("Повернуть на");
+            rotateMapMenuItem.DropDownItems.Add(CreateMapTransformMenuItem(
+                "90 градусов",
+                MapTransformation.RotateClockwise90));
+            rotateMapMenuItem.DropDownItems.Add(CreateMapTransformMenuItem(
+                "180 градусов",
+                MapTransformation.Rotate180));
+            rotateMapMenuItem.DropDownItems.Add(CreateMapTransformMenuItem(
+                "270 градусов",
+                MapTransformation.RotateClockwise270));
+
+            ToolStripMenuItem reflectMapMenuItem = new ToolStripMenuItem("Отразить по");
+            reflectMapMenuItem.DropDownItems.Add(CreateMapTransformMenuItem(
+                "вертикали",
+                MapTransformation.FlipVertically));
+            reflectMapMenuItem.DropDownItems.Add(CreateMapTransformMenuItem(
+                "горизонтали",
+                MapTransformation.FlipHorizontally));
+
+            transformMapMenuItem.DropDownItems.Add(rotateMapMenuItem);
+            transformMapMenuItem.DropDownItems.Add(reflectMapMenuItem);
+            fileMenuItem.DropDownItems.Add(transformMapMenuItem);
 
             ToolStripMenuItem exportMenuItem = new ToolStripMenuItem("Экспорт");
             ToolStripMenuItem exportPngMenuItem = new ToolStripMenuItem("PNG");
